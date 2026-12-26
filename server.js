@@ -119,25 +119,88 @@ async function isSocketHealthy() {
 }
 
 let reinitLock = false;
+let shuttingDown = false;
+const V7_CLEAN_MARKER = path.join(AUTH_DIR, ".baileys-v7-clean");
+
+function tulisMarkerV7Clean() {
+  try {
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    fs.writeFileSync(
+      V7_CLEAN_MARKER,
+      JSON.stringify({
+        migratedAt: new Date().toISOString(),
+        engine: "baileys-v7",
+      }),
+    );
+  } catch (e) {
+    addLog("warn", "Gagal menulis marker migrasi v7", { error: e?.message });
+  }
+}
 
 function wipeAuthDir() {
   try {
     // Kosongkan ISI folder, jangan hapus foldernya: kalau WA_AUTH_DIR menunjuk
     // ke persistent volume, menghapus titik mount-nya akan gagal atau merusak.
+    let removed = 0;
     for (const nama of fs.readdirSync(AUTH_DIR)) {
-      fs.rmSync(path.join(AUTH_DIR, nama), { recursive: true, force: true });
+      if (nama === "lost+found") continue;
+      try {
+        fs.rmSync(path.join(AUTH_DIR, nama), { recursive: true, force: true });
+        removed++;
+      } catch (itemErr) {
+        addLog("warn", "Gagal hapus item di AUTH_DIR", {
+          nama,
+          error: itemErr?.message,
+        });
+      }
     }
     sentMessages.clear();
-    addLog("info", "Auth dir wiped", { dir: AUTH_DIR });
+    tulisMarkerV7Clean();
+    addLog("info", "Auth dir wiped", { dir: AUTH_DIR, removed });
+    return removed;
   } catch (e) {
     if (e?.code !== "ENOENT") {
       addLog("error", "Gagal wipe auth dir", { error: e?.message });
     }
+    return 0;
+  }
+}
+
+function ensureV7CleanSession() {
+  try {
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    if (fs.existsSync(V7_CLEAN_MARKER)) {
+      addLog("info", "Sesi Baileys v7 persisten siap digunakan", {
+        dir: AUTH_DIR,
+      });
+      return;
+    }
+    const existing = fs
+      .readdirSync(AUTH_DIR)
+      .filter((nama) => nama !== "lost+found");
+    if (existing.length > 0) {
+      const removed = wipeAuthDir();
+      addLog(
+        "warn",
+        "Migrasi Baileys v7: sesi lama dibersihkan otomatis, silakan scan QR baru",
+        { dir: AUTH_DIR, removed },
+      );
+    } else {
+      tulisMarkerV7Clean();
+      addLog("info", "Direktori sesi Baileys v7 bersih diinisialisasi", {
+        dir: AUTH_DIR,
+      });
+    }
+  } catch (e) {
+    addLog("error", "Gagal memeriksa migrasi sesi v7", {
+      dir: AUTH_DIR,
+      error: e?.message,
+    });
   }
 }
 
 async function safeReinitialize(reason = "unknown", { wipeSession = false } = {}) {
-  if (reinitLock) return;
+  if (shuttingDown || reinitLock) return;
   reinitLock = true;
 
   addLog("warn", "Reinitializing WA socket", { reason, wipeSession });
@@ -157,6 +220,7 @@ async function safeReinitialize(reason = "unknown", { wipeSession = false } = {}
 
   setTimeout(async () => {
     try {
+      if (shuttingDown) return;
       await startSocket();
       addLog("info", "startSocket() called");
     } catch (e) {
@@ -217,32 +281,47 @@ function muatSimpananPesan() {
         n++;
       } catch {}
     }
-    addLog("info", "Simpanan pesan dimuat", { jumlah: n });
-  } catch {
-    // berkas belum ada pada jalan pertama — wajar, abaikan
+    addLog("info", "Simpanan pesan dimuat", { jumlah: n, dir: AUTH_DIR });
+  } catch (e) {
+    if (e?.code !== "ENOENT") {
+      addLog("warn", "Gagal memuat simpanan pesan", {
+        file: SENT_FILE,
+        error: e?.message,
+      });
+    }
   }
 }
 
 let simpanTertunda = null;
+function simpanSimpananPesanSync() {
+  if (simpanTertunda) {
+    clearTimeout(simpanTertunda);
+    simpanTertunda = null;
+  }
+  try {
+    const keluar = {};
+    for (const [id, v] of sentMessages) {
+      try {
+        keluar[id] = {
+          b: Buffer.from(proto.Message.encode(v.m).finish()).toString("base64"),
+          t: v.t,
+        };
+      } catch {}
+    }
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    const tmpFile = `${SENT_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(keluar));
+    fs.renameSync(tmpFile, SENT_FILE);
+  } catch (e) {
+    addLog("warn", "Gagal menyimpan simpanan pesan", { error: e?.message });
+  }
+}
+
 function jadwalkanSimpan() {
   if (simpanTertunda) return;
   simpanTertunda = setTimeout(() => {
     simpanTertunda = null;
-    try {
-      const keluar = {};
-      for (const [id, v] of sentMessages) {
-        try {
-          keluar[id] = {
-            b: Buffer.from(proto.Message.encode(v.m).finish()).toString("base64"),
-            t: v.t,
-          };
-        } catch {}
-      }
-      fs.mkdirSync(AUTH_DIR, { recursive: true });
-      fs.writeFileSync(SENT_FILE, JSON.stringify(keluar));
-    } catch (e) {
-      addLog("warn", "Gagal menyimpan simpanan pesan", { error: e?.message });
-    }
+    simpanSimpananPesanSync();
   }, 3000);
 }
 
@@ -255,6 +334,7 @@ function rememberSent(sent) {
   jadwalkanSimpan();
 }
 
+ensureV7CleanSession();
 muatSimpananPesan();
 
 async function startSocket() {
@@ -283,6 +363,10 @@ async function startSocket() {
     logger,
     browser: ["TirtaBening", "Chrome", "1.0.0"],
     defaultQueryTimeoutMs: 60_000,
+    syncFullHistory: false,
+    markOnlineOnConnect: false,
+    enableAutoSessionRecreation: true,
+    enableRecentMessageCache: true,
     getMessage: async (key) => {
       const found = sentMessages.get(key?.id);
       addLog(found ? "info" : "warn", "Retry receipt diminta penerima", {
@@ -327,6 +411,11 @@ async function startSocket() {
       ready = false;
       me = null;
 
+      if (shuttingDown) {
+        state = "SHUTTING_DOWN";
+        return;
+      }
+
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const loggedOut = statusCode === DisconnectReason.loggedOut;
 
@@ -350,7 +439,7 @@ startSocket().catch((e) => {
 
 // Health monitor tiap 30 detik
 setInterval(async () => {
-  if (!ready) return;
+  if (shuttingDown || !ready) return;
 
   const healthy = await isSocketHealthy();
   if (!healthy) {
@@ -663,6 +752,39 @@ app.get("/logs", (req, res) => {
   res.json({ ok: true, items: slice });
 });
 
-app.listen(PORT, () => {
-  console.log(`[WA-SENDER] listening on :${PORT}`);
+const server = app.listen(PORT, () => {
+  console.log(`[WA-SENDER] listening on :${PORT} (AUTH_DIR=${AUTH_DIR})`);
 });
+
+function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  ready = false;
+  state = "SHUTTING_DOWN";
+  addLog("warn", "Graceful shutdown dimulai", {
+    signal,
+    simpanan: sentMessages.size,
+  });
+
+  // Pastikan seluruh simpanan retry pesan langsung ter-flush ke disk sebelum mati
+  simpanSimpananPesanSync();
+
+  const currentSock = sock;
+  sock = null;
+  try {
+    currentSock?.end?.(undefined);
+  } catch {}
+
+  const forceTimer = setTimeout(() => {
+    process.exit(0);
+  }, 3000);
+  forceTimer.unref?.();
+
+  server.close(() => {
+    clearTimeout(forceTimer);
+    process.exit(0);
+  });
+}
+
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));
