@@ -1,21 +1,24 @@
-require("dotenv").config();
+import "dotenv/config";
 
-const fs = require("fs");
-const path = require("path");
-const express = require("express");
-const cors = require("cors");
-const rateLimit = require("express-rate-limit");
-const qrcodeTerminal = require("qrcode-terminal");
-const QRCode = require("qrcode");
-const pino = require("pino");
-const {
-  default: makeWASocket,
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import express from "express";
+import cors from "cors";
+import rateLimit from "express-rate-limit";
+import qrcodeTerminal from "qrcode-terminal";
+import QRCode from "qrcode";
+import pino from "pino";
+import makeWASocket, {
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
   DisconnectReason,
   proto,
-} = require("baileys");
+} from "baileys";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const app = express();
 
@@ -93,9 +96,21 @@ async function isSocketHealthy() {
     if (!sock) return false;
     if (!ready) return false;
     if (!sock.user) return false;
-    // ws.readyState 1 === OPEN
-    if (sock.ws && typeof sock.ws.readyState === "number" && sock.ws.readyState !== 1) {
-      return false;
+    // Baileys v7 WebSocketClient expose `isOpen` & `socket.readyState` (1 === OPEN)
+    if (sock.ws) {
+      if (typeof sock.ws.isOpen === "boolean" && !sock.ws.isOpen) {
+        return false;
+      }
+      if (typeof sock.ws.readyState === "number" && sock.ws.readyState !== 1) {
+        return false;
+      }
+      if (
+        sock.ws.socket &&
+        typeof sock.ws.socket.readyState === "number" &&
+        sock.ws.socket.readyState !== 1
+      ) {
+        return false;
+      }
     }
     return true;
   } catch {
@@ -130,9 +145,12 @@ async function safeReinitialize(reason = "unknown", { wipeSession = false } = {}
   ready = false;
   state = "REINITIALIZING";
   me = null;
+  lastQRData = null;
 
+  const prevSock = sock;
+  sock = null;
   try {
-    sock?.end?.(undefined);
+    prevSock?.end?.(undefined);
   } catch {}
 
   if (wipeSession) wipeAuthDir();
@@ -241,16 +259,30 @@ muatSimpananPesan();
 
 async function startSocket() {
   const { state: authState, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
 
-  sock = makeWASocket({
+  let version;
+  try {
+    const latest = await fetchLatestBaileysVersion();
+    version = latest?.version;
+  } catch (e) {
+    addLog("warn", "Gagal ambil versi terbaru Baileys, pakai bawaan", {
+      error: e?.message,
+    });
+  }
+
+  addLog("info", "Memulai socket Baileys v7", {
+    waVersion: version ? version.join(".") : "default",
+  });
+
+  const currentSock = makeWASocket({
     auth: {
       creds: authState.creds,
       keys: makeCacheableSignalKeyStore(authState.keys, logger),
     },
-    version,
+    ...(version ? { version } : {}),
     logger,
     browser: ["TirtaBening", "Chrome", "1.0.0"],
+    defaultQueryTimeoutMs: 60_000,
     getMessage: async (key) => {
       const found = sentMessages.get(key?.id);
       addLog(found ? "info" : "warn", "Retry receipt diminta penerima", {
@@ -263,9 +295,13 @@ async function startSocket() {
     },
   });
 
-  sock.ev.on("creds.update", saveCreds);
+  sock = currentSock;
 
-  sock.ev.on("connection.update", async (update) => {
+  currentSock.ev.on("creds.update", saveCreds);
+
+  currentSock.ev.on("connection.update", async (update) => {
+    if (sock !== currentSock) return;
+
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
@@ -281,7 +317,7 @@ async function startSocket() {
     if (connection === "open") {
       state = "READY";
       ready = true;
-      me = buildMe(sock);
+      me = buildMe(currentSock);
       lastQRData = null;
       addLog("info", "WhatsApp Ready", { me });
       console.log("[WA] Ready.");
@@ -295,7 +331,7 @@ async function startSocket() {
       const loggedOut = statusCode === DisconnectReason.loggedOut;
 
       state = loggedOut ? "LOGOUT" : "DISCONNECTED";
-      addLog(loggedOut ? "warn" : "warn", "Connection closed", {
+      addLog("warn", "Connection closed", {
         statusCode,
         loggedOut,
       });
@@ -335,13 +371,6 @@ function normalizePhone(raw) {
   if (digits.startsWith("8")) return "62" + digits;
   // jika sudah +62 (dihilangkan plus), atau negara lain, gunakan apa adanya
   return digits;
-}
-
-// Normalisasi nomor
-function normNumber(raw) {
-  return String(raw || "")
-    .replace(/\D/g, "")
-    .replace(/^0/, "62");
 }
 
 function toJid(msisdn) {
@@ -412,7 +441,7 @@ app.post("/send", writeLimiter, async (req, res) => {
       to: msisdn,
     });
   } catch (e) {
-    addLog("error", "Send text FAIL", { error: e?.message });
+    addLog("error", "Send text FAIL", { to: req.body?.to, error: e?.message });
     console.error("[/send] error:", e);
     return res.status(500).json({
       ok: false,
@@ -432,7 +461,17 @@ app.post("/send-document", writeLimiter, async (req, res) => {
         .json({ ok: false, message: "url atau base64 wajib" });
     }
 
-    const jid = toJid(normNumber(to));
+    const msisdn = normalizePhone(to);
+    if (!msisdn) {
+      return res.status(400).json({ ok: false, message: "Nomor tidak valid" });
+    }
+    if (!sock) {
+      return res
+        .status(500)
+        .json({ ok: false, message: "Socket WA belum siap" });
+    }
+
+    const jid = toJid(msisdn);
 
     let buffer,
       mime = mimeType || "application/pdf",
@@ -453,7 +492,7 @@ app.post("/send-document", writeLimiter, async (req, res) => {
     });
     rememberSent(sent);
 
-    addLog("info", "Send document OK", { to, filename: name });
+    addLog("info", "Send document OK", { to: msisdn, filename: name });
     return res.json({ ok: true });
   } catch (e) {
     addLog("error", "Send document FAIL", {
@@ -470,6 +509,16 @@ app.post("/send-document", writeLimiter, async (req, res) => {
 app.post("/send-image", writeLimiter, async (req, res) => {
   try {
     if (await ensureReady(res)) return;
+
+    const healthy = await isSocketHealthy();
+    if (!healthy) {
+      await safeReinitialize("unhealthy before send-image");
+      return res.status(503).json({
+        ok: false,
+        message: "WA session tidak sehat. Coba lagi beberapa detik.",
+      });
+    }
+
     const { to, url, base64, caption, mimeType, filename } = req.body || {};
     if (!to) return res.status(400).json({ ok: false, message: "`to` wajib" });
     if (!url && !base64)
@@ -477,7 +526,12 @@ app.post("/send-image", writeLimiter, async (req, res) => {
         .status(400)
         .json({ ok: false, message: "`url` atau `base64` wajib" });
 
-    const jid = toJid(normNumber(to));
+    const msisdn = normalizePhone(to);
+    if (!msisdn) {
+      return res.status(400).json({ ok: false, message: "Nomor tidak valid" });
+    }
+
+    const jid = toJid(msisdn);
 
     // deteksi mime default
     const mime = mimeType || "image/jpeg";
@@ -501,7 +555,7 @@ app.post("/send-image", writeLimiter, async (req, res) => {
     void name;
 
     addLog("info", "Send image OK", {
-      to,
+      to: msisdn,
       id: sent?.key?.id || null,
       filename: name,
     });
@@ -569,7 +623,14 @@ app.post("/logout", writeLimiter, async (req, res) => {
     ready = false;
     state = "LOGOUT";
     me = null;
-    await sock?.logout?.();
+    try {
+      await sock?.logout?.();
+    } catch (logoutErr) {
+      addLog("warn", "Logout WA gagal di socket, lanjut wipe & reinit", {
+        error: logoutErr?.message,
+      });
+      await safeReinitialize("logout_fallback", { wipeSession: true });
+    }
     addLog("info", "Logout session OK");
     res.json({ ok: true });
   } catch (e) {
